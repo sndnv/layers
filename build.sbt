@@ -24,8 +24,8 @@ ThisBuild / developers    := List(
 lazy val versions = (
   // pekko
   pekko = "2.0.0",
-  pekkoHttp = "2.0.0",
-  pekkoJson = "4.0.0",
+  pekkoHttp = "2.0.1",
+  pekkoJson = "4.1.0",
 
   // persistence
   slick = "3.6.1",
@@ -39,13 +39,13 @@ lazy val versions = (
   // testing
   scalaCheck = "1.20.0",
   scalaTest = "3.2.20",
-  mockito = "5.24.0",
+  mockito = "5.25.0",
   jimfs = "1.3.2",
 
   // misc
   playJson = "3.0.6",
   jose4j = "0.9.7",
-  logback = "1.6.7"
+  logback = "1.6.8"
 )
 
 lazy val root = project

@@ -5,6 +5,7 @@ import scala.concurrent.Future
 import scala.util.control.NonFatal
 
 import io.github.sndnv.layers.security.Metrics
+import io.github.sndnv.layers.security.exceptions.AccessDeniedFailure
 import io.github.sndnv.layers.security.exceptions.ProviderFailure
 import io.github.sndnv.layers.security.oauth.OAuthClient.AccessTokenResponse
 import io.github.sndnv.layers.security.oauth.OAuthClient.GrantType
@@ -117,7 +118,10 @@ class DefaultOAuthClient(
             .to[String]
             .flatMap { response =>
               val message = s"Token retrieval from [$tokenEndpoint] failed with [${code.value}]: [$response]"
-              Future.failed(ProviderFailure(message))
+              code match {
+                case StatusCodes.BadRequest | StatusCodes.Unauthorized => Future.failed(AccessDeniedFailure(message))
+                case _                                                 => Future.failed(ProviderFailure(message))
+              }
             }
       }
 }
