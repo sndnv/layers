@@ -5,6 +5,8 @@ import scala.util.control.NonFatal
 
 import com.typesafe.config.Config
 import com.typesafe.config.ConfigFactory
+import io.github.sndnv.layers.security.exceptions.AccessDeniedFailure
+import io.github.sndnv.layers.security.exceptions.ProviderFailure
 import io.github.sndnv.layers.security.mocks.MockJwksGenerator
 import io.github.sndnv.layers.security.mocks.MockJwtEndpoint
 import io.github.sndnv.layers.security.oauth.OAuthClient.GrantParameters
@@ -167,6 +169,7 @@ class DefaultOAuthClientSpec extends UnitSpec with BeforeAndAfterAll {
         fail(s"Unexpected response received: [$response]")
       }
       .recover { case NonFatal(e) =>
+        e shouldBe a[ProviderFailure]
         e.getMessage should startWith("Failed to retrieve token")
         e.getMessage should include("Connection refused")
         telemetry.layers.security.oauthClient.token should be(0)
@@ -191,6 +194,7 @@ class DefaultOAuthClientSpec extends UnitSpec with BeforeAndAfterAll {
       }
       .recover { case NonFatal(e) =>
         endpoint.stop()
+        e shouldBe a[ProviderFailure]
         e.getMessage should startWith("Failed to unmarshal response [200 OK]")
         e.getMessage should include("Unsupported Content-Type")
         telemetry.layers.security.oauthClient.token should be(0)
@@ -217,8 +221,107 @@ class DefaultOAuthClientSpec extends UnitSpec with BeforeAndAfterAll {
       .recover { case NonFatal(e) =>
         endpoint.stop()
 
+        e shouldBe a[ProviderFailure]
+
         e.getMessage should startWith(
           s"Token retrieval from [$tokenEndpoint] failed with [500 Internal Server Error]"
+        )
+
+        telemetry.layers.security.oauthClient.token should be(0)
+      }
+  }
+
+  it should "handle missing token endpoints" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = createEndpoint(port = ports.dequeue())
+    endpoint.start()
+
+    val tokenEndpoint = s"${endpoint.url}/token/missing"
+    val client = createClient(endpoint = tokenEndpoint)
+
+    client
+      .token(
+        scope = Some(clientId),
+        parameters = GrantParameters.ClientCredentials()
+      )
+      .map { response =>
+        fail(s"Unexpected response received: [$response]")
+      }
+      .recover { case NonFatal(e) =>
+        endpoint.stop()
+
+        e shouldBe a[ProviderFailure]
+
+        e.getMessage should startWith(
+          s"Token retrieval from [$tokenEndpoint] failed with [404 Not Found]"
+        )
+
+        telemetry.layers.security.oauthClient.token should be(0)
+      }
+  }
+
+  it should "handle rejected grants" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = createEndpoint(port = ports.dequeue())
+    endpoint.start()
+
+    val tokenEndpoint = s"${endpoint.url}/token"
+    val client = createClient(endpoint = tokenEndpoint, useQueryString = false)
+
+    client
+      .token(
+        scope = Some(clientId),
+        parameters = GrantParameters.RefreshToken(refreshToken = "test")
+      )
+      .map { response =>
+        fail(s"Unexpected response received: [$response]")
+      }
+      .recover { case NonFatal(e) =>
+        endpoint.stop()
+
+        e shouldBe an[AccessDeniedFailure]
+
+        e.getMessage should startWith(
+          s"Token retrieval from [$tokenEndpoint] failed with [400 Bad Request]"
+        )
+
+        telemetry.layers.security.oauthClient.token should be(0)
+      }
+  }
+
+  it should "handle rejected client credentials" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = createEndpoint(port = ports.dequeue())
+    endpoint.start()
+
+    val tokenEndpoint = s"${endpoint.url}/token"
+
+    val client = DefaultOAuthClient(
+      tokenEndpoint = tokenEndpoint,
+      client = clientId,
+      clientSecret = "test",
+      useQueryString = true,
+      context = None
+    )
+
+    client
+      .token(
+        scope = Some(clientId),
+        parameters = GrantParameters.ClientCredentials()
+      )
+      .map { response =>
+        fail(s"Unexpected response received: [$response]")
+      }
+      .recover { case NonFatal(e) =>
+        endpoint.stop()
+
+        e shouldBe an[AccessDeniedFailure]
+
+        e.getMessage should startWith(
+          s"Token retrieval from [$tokenEndpoint] failed with [401 Unauthorized]"
         )
 
         telemetry.layers.security.oauthClient.token should be(0)
