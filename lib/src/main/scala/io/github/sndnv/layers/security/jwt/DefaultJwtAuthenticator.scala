@@ -11,6 +11,7 @@ import scala.util.control.NonFatal
 
 import io.github.sndnv.layers.security.Metrics
 import io.github.sndnv.layers.security.exceptions.AuthenticationFailure
+import io.github.sndnv.layers.security.exceptions.ProviderFailure
 import io.github.sndnv.layers.security.keys.KeyProvider
 import io.github.sndnv.layers.telemetry.TelemetryContext
 import org.jose4j.jwa.AlgorithmConstraints
@@ -53,11 +54,17 @@ class DefaultJwtAuthenticator(
     result
       .recoverWith { case NonFatal(e) =>
         metrics.recordAuthentication(authenticator = name, successful = false)
-        Future.failed(
-          AuthenticationFailure(
-            s"Failed to authenticate token: [${e.getClass.getSimpleName}: ${e.getMessage}]"
-          )
-        )
+        e match {
+          case e: ProviderFailure =>
+            Future.failed(e)
+
+          case _ =>
+            Future.failed(
+              AuthenticationFailure(
+                s"Failed to authenticate token: [${e.getClass.getSimpleName}: ${e.getMessage}]"
+              )
+            )
+        }
       }
   }
 
