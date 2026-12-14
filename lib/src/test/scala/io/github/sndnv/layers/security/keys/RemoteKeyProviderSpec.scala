@@ -1,6 +1,7 @@
 package io.github.sndnv.layers.security.keys
 
 import scala.collection.mutable
+import scala.concurrent.Future
 import scala.concurrent.duration.*
 import scala.util.Failure
 import scala.util.Success
@@ -8,6 +9,8 @@ import scala.util.control.NonFatal
 
 import com.typesafe.config.Config
 import com.typesafe.config.ConfigFactory
+import io.github.sndnv.layers.security.exceptions.AuthenticationFailure
+import io.github.sndnv.layers.security.exceptions.ProviderFailure
 import io.github.sndnv.layers.security.mocks.MockJwksEndpoint
 import io.github.sndnv.layers.security.tls.EndpointContext
 import io.github.sndnv.layers.telemetry.mocks.MockTelemetryContext
@@ -75,7 +78,7 @@ class RemoteKeyProviderSpec extends UnitSpec with BeforeAndAfterAll {
         endpoint.stop()
 
         endpoint.count(path = jwksPath) should be(1)
-        e.getMessage should be(s"Key [$expectedKeyId] was not found")
+        e should be(AuthenticationFailure(s"Key [$expectedKeyId] was not found"))
 
         telemetry.layers.security.keyProvider.keyRefresh should be(1)
       }
@@ -98,9 +101,7 @@ class RemoteKeyProviderSpec extends UnitSpec with BeforeAndAfterAll {
         fail(s"Received unexpected response from provider: [$response]")
       }
       .recover { case NonFatal(e) =>
-        e.getMessage should be("Key expected but none was provided")
-
-        telemetry.layers.security.keyProvider.keyRefresh should be(1)
+        e should be(AuthenticationFailure("Key expected but none was provided"))
       }
   }
 
@@ -263,7 +264,248 @@ class RemoteKeyProviderSpec extends UnitSpec with BeforeAndAfterAll {
         endpoint.stop()
 
         endpoint.count(path = jwksPath) should be >= 2
-        e.getMessage should be(s"Key [$expectedKeyId] was not found")
+        e should be(ProviderFailure(s"Keys from JWKs endpoint [${endpoint.url}$jwksPath] are not available"))
+
+        telemetry.layers.security.keyProvider.keyRefresh should be >= 2
+      }
+  }
+
+  it should "refresh keys periodically" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = MockJwksEndpoint(port = ports.dequeue())
+    endpoint.start().await
+
+    val jwksPath = "/valid/jwks.json"
+    val refreshInterval = 50.millis
+
+    val _ = RemoteKeyProvider(
+      jwksEndpoint = s"${endpoint.url}$jwksPath",
+      context = None,
+      refreshInterval = refreshInterval,
+      refreshRetryInterval = 1.minute,
+      issuer = "self"
+    )
+
+    after(delay = refreshInterval * 20)(Future.unit).map { _ =>
+      endpoint.stop()
+
+      endpoint.count(path = jwksPath) should be >= 3
+      telemetry.layers.security.keyProvider.keyRefresh should be >= 3
+    }
+  }
+
+  it should "refresh keys when unknown keys are requested" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = MockJwksEndpoint(port = ports.dequeue())
+    endpoint.start().await
+
+    val jwksPath = "/rotating/jwks.json"
+    val refreshRetryInterval = 100.millis
+
+    val provider = RemoteKeyProvider(
+      jwksEndpoint = s"${endpoint.url}$jwksPath",
+      context = None,
+      refreshInterval = 1.minute,
+      refreshRetryInterval = refreshRetryInterval,
+      issuer = "self"
+    )
+
+    val initialKey = provider.key(id = Some("rsa-1")).await
+    endpoint.count(path = jwksPath) should be(1)
+
+    await(delay = refreshRetryInterval * 3)
+
+    val rotatedKey = provider.key(id = Some("ec-1")).await
+    endpoint.count(path = jwksPath) should be(2)
+
+    provider
+      .key(id = Some("rsa-1"))
+      .map { response =>
+        fail(s"Received unexpected response from provider: [$response]")
+      }
+      .recover { case NonFatal(e) =>
+        endpoint.stop()
+
+        initialKey should be(endpoint.keys("rsa-1"))
+        rotatedKey should be(endpoint.keys("ec-1"))
+        e should be(AuthenticationFailure("Key [rsa-1] was not found"))
+
+        telemetry.layers.security.keyProvider.keyRefresh should be >= 2
+      }
+  }
+
+  it should "share key refreshes between concurrent requests" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = MockJwksEndpoint(port = ports.dequeue())
+    endpoint.start().await
+
+    val jwksPath = "/rotating/jwks.json"
+    val refreshRetryInterval = 200.millis
+
+    val provider = RemoteKeyProvider(
+      jwksEndpoint = s"${endpoint.url}$jwksPath",
+      context = None,
+      refreshInterval = 1.minute,
+      refreshRetryInterval = refreshRetryInterval,
+      issuer = "self"
+    )
+
+    val _ = provider.key(id = Some("rsa-1")).await
+    endpoint.count(path = jwksPath) should be(1)
+
+    await(delay = refreshRetryInterval + 100.millis)
+
+    val keyIds = Seq("ec-0", "ec-1", "ec-2", "ec-0", "ec-1", "ec-2")
+
+    Future
+      .sequence(keyIds.map(keyId => provider.key(id = Some(keyId))))
+      .map { keys =>
+        endpoint.stop()
+
+        keys should be(keyIds.map(endpoint.keys))
+        endpoint.count(path = jwksPath) should be(2)
+        telemetry.layers.security.keyProvider.keyRefresh should be(2)
+      }
+  }
+
+  it should "not refresh keys more often than the retry interval" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = MockJwksEndpoint(port = ports.dequeue())
+    endpoint.start().await
+
+    val jwksPath = "/valid/jwks.json"
+
+    val provider = RemoteKeyProvider(
+      jwksEndpoint = s"${endpoint.url}$jwksPath",
+      context = None,
+      refreshInterval = 1.minute,
+      refreshRetryInterval = 1.minute,
+      issuer = "self"
+    )
+
+    val _ = provider.key(id = Some("rsa-1")).await
+    val cachedKey = provider.key(id = Some("rsa-1")).await
+
+    val unknownKeyIds = Seq("test-0", "test-1", "test-2")
+
+    Future
+      .sequence(unknownKeyIds.map(keyId => provider.key(id = Some(keyId)).failed))
+      .map { failures =>
+        endpoint.stop()
+
+        cachedKey should be(endpoint.keys("rsa-1"))
+        failures should be(unknownKeyIds.map(keyId => AuthenticationFailure(s"Key [$keyId] was not found")))
+        endpoint.count(path = jwksPath) should be(1)
+        telemetry.layers.security.keyProvider.keyRefresh should be(1)
+      }
+  }
+
+  it should "fail to provide keys if they could not be loaded in time" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = MockJwksEndpoint(port = ports.dequeue())
+    endpoint.start().await
+
+    val jwksPath = "/delayed/jwks.json"
+
+    val provider = RemoteKeyProvider(
+      jwksEndpoint = s"${endpoint.url}$jwksPath",
+      context = None,
+      refreshInterval = 1.minute,
+      refreshRetryInterval = 1.minute,
+      issuer = "self"
+    )
+
+    provider
+      .key(id = Some("rsa-1"))
+      .map { response =>
+        fail(s"Received unexpected response from provider: [$response]")
+      }
+      .recover { case NonFatal(e) =>
+        endpoint.stop()
+
+        e should be(ProviderFailure(s"Keys from JWKs endpoint [${endpoint.url}$jwksPath] are not available"))
+      }
+  }
+
+  it should "time out key refreshes" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = MockJwksEndpoint(port = ports.dequeue())
+    endpoint.start().await
+
+    val jwksPath = "/delayed/jwks.json"
+
+    val _ = RemoteKeyProvider(
+      jwksEndpoint = s"${endpoint.url}$jwksPath",
+      context = None,
+      refreshInterval = 1.minute,
+      refreshRetryInterval = 100.millis,
+      issuer = "self"
+    )
+
+    after(delay = timeout.duration * 2 + 400.millis)(Future.unit).map { _ =>
+      endpoint.stop()
+
+      telemetry.layers.security.keyProvider.keyRefresh should be >= 2
+    }
+  }
+
+  it should "fail to provide keys if the endpoint provides no usable keys" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val endpoint = MockJwksEndpoint(port = ports.dequeue())
+    endpoint.start().await
+
+    val jwksPath = "/empty/jwks.json"
+
+    val provider = RemoteKeyProvider(
+      jwksEndpoint = s"${endpoint.url}$jwksPath",
+      context = None,
+      refreshInterval = 1.minute,
+      refreshRetryInterval = 1.minute,
+      issuer = "self"
+    )
+
+    provider
+      .key(id = Some("rsa-1"))
+      .map { response =>
+        fail(s"Received unexpected response from provider: [$response]")
+      }
+      .recover { case NonFatal(e) =>
+        endpoint.stop()
+
+        endpoint.count(path = jwksPath) should be(1)
+        e should be(ProviderFailure(s"Keys from JWKs endpoint [${endpoint.url}$jwksPath] are not available"))
+
+        telemetry.layers.security.keyProvider.keyRefresh should be(1)
+      }
+  }
+
+  it should "keep refreshing keys after unexpected failures" in {
+    implicit val telemetry: MockTelemetryContext = MockTelemetryContext()
+
+    val jwksEndpoint = "http://local host/jwks.json"
+    val refreshRetryInterval = 50.millis
+
+    val provider = RemoteKeyProvider(
+      jwksEndpoint = jwksEndpoint,
+      context = None,
+      refreshInterval = 1.minute,
+      refreshRetryInterval = refreshRetryInterval,
+      issuer = "self"
+    )
+
+    after(delay = refreshRetryInterval * 6)(provider.key(id = Some("rsa-1")))
+      .map { response =>
+        fail(s"Received unexpected response from provider: [$response]")
+      }
+      .recover { case NonFatal(e) =>
+        e should be(ProviderFailure(s"Keys from JWKs endpoint [$jwksEndpoint] are not available"))
 
         telemetry.layers.security.keyProvider.keyRefresh should be >= 2
       }

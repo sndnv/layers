@@ -4,7 +4,7 @@ import java.security.Key
 
 import scala.concurrent.Future
 
-import io.github.sndnv.layers.security.exceptions.ProviderFailure
+import io.github.sndnv.layers.security.exceptions.AuthenticationFailure
 import org.jose4j.jwk.*
 
 final class LocalKeyProvider(
@@ -23,7 +23,7 @@ final class LocalKeyProvider(
   override def key(id: Option[String]): Future[Key] =
     id match {
       case Some(keyId) if jwk.getKeyId == keyId => Future.successful(key)
-      case Some(keyId)                          => Future.failed(ProviderFailure(s"Key [$keyId] was not expected"))
+      case Some(keyId)                          => Future.failed(AuthenticationFailure(s"Key [$keyId] was not expected"))
       case None                                 => Future.successful(key)
     }
 }

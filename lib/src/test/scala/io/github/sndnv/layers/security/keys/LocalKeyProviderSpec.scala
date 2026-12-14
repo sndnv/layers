@@ -2,6 +2,7 @@ package io.github.sndnv.layers.security.keys
 
 import scala.util.control.NonFatal
 
+import io.github.sndnv.layers.security.exceptions.AuthenticationFailure
 import io.github.sndnv.layers.security.mocks.MockJwksGenerator
 import io.github.sndnv.layers.testing.UnitSpec
 
@@ -66,6 +67,7 @@ class LocalKeyProviderSpec extends UnitSpec {
         fail(s"Received unexpected response from provider: [$response]")
       }
       .recover { case NonFatal(e) =>
+        e shouldBe an[AuthenticationFailure]
         e.getMessage should be(s"Key [$keyId] was not expected")
       }
   }

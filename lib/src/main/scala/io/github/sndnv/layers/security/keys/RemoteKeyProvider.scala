@@ -4,6 +4,7 @@ import java.security.Key
 
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
+import scala.concurrent.duration.Deadline
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
@@ -11,12 +12,17 @@ import scala.util.control.NonFatal
 
 import io.github.sndnv.layers.persistence.memory.MemoryStore
 import io.github.sndnv.layers.security.Metrics
+import io.github.sndnv.layers.security.exceptions.AuthenticationFailure
 import io.github.sndnv.layers.security.exceptions.ProviderFailure
 import io.github.sndnv.layers.security.tls.EndpointContext
 import io.github.sndnv.layers.streaming.Operators.ExtendedSource
 import io.github.sndnv.layers.telemetry.TelemetryContext
 import org.apache.pekko.Done
+import org.apache.pekko.actor.typed.ActorRef
 import org.apache.pekko.actor.typed.ActorSystem
+import org.apache.pekko.actor.typed.Behavior
+import org.apache.pekko.actor.typed.scaladsl.AskPattern.*
+import org.apache.pekko.actor.typed.scaladsl.Behaviors
 import org.apache.pekko.actor.typed.scaladsl.LoggerOps
 import org.apache.pekko.http.scaladsl.Http
 import org.apache.pekko.http.scaladsl.HttpsConnectionContext
@@ -25,6 +31,7 @@ import org.apache.pekko.http.scaladsl.model.HttpRequest
 import org.apache.pekko.http.scaladsl.model.HttpResponse
 import org.apache.pekko.http.scaladsl.model.StatusCodes
 import org.apache.pekko.http.scaladsl.unmarshalling.Unmarshal
+import org.apache.pekko.pattern.after
 import org.apache.pekko.util.Timeout
 import org.jose4j.jwk.JsonWebKeySet
 import org.jose4j.jws.AlgorithmIdentifiers
@@ -48,30 +55,60 @@ final class RemoteKeyProvider(
 
   private val cache = MemoryStore[String, Key](name = "jwk-provider-cache")
 
-  private val init = refreshKeys()
+  private val refresherRef = system.systemActorOf(
+    behavior = RemoteKeyProvider.refresher(
+      jwksEndpoint = jwksEndpoint,
+      refresh = () => refreshKeys(),
+      refreshInterval = refreshInterval,
+      refreshRetryInterval = refreshRetryInterval
+    ),
+    name = s"jwk-provider-refresher-${java.util.UUID.randomUUID().toString}"
+  )
 
   override def key(id: Option[String]): Future[Key] =
     id match {
-      case Some(keyId) if init.isCompleted => key(keyId)
-      case Some(keyId)                     => init.flatMap(_ => key(keyId))
-      case None                            => Future.failed(ProviderFailure("Key expected but none was provided"))
+      case Some(keyId) => key(keyId)
+      case None        => Future.failed(AuthenticationFailure("Key expected but none was provided"))
     }
 
   private def key(id: String): Future[Key] =
+    find(id)
+      .recoverWith { case NonFatal(_) =>
+        Future.failed(ProviderFailure(s"Keys from JWKs endpoint [$jwksEndpoint] are not available"))
+      }
+      .flatMap {
+        case Some(key) => Future.successful(key)
+        case None      => Future.failed(AuthenticationFailure(s"Key [$id] was not found"))
+      }
+
+  private def find(id: String): Future[Option[Key]] =
     cache.get(id).flatMap {
-      case Some(key) => Future.successful(key)
-      case None      => Future.failed(ProviderFailure(s"Key [$id] was not found"))
+      case None =>
+        (refresherRef ? ((ref: ActorRef[Boolean]) => RemoteKeyProvider.Refresh(ref))).flatMap {
+          case true  => cache.get(id)
+          case false => Future.failed(ProviderFailure(s"Keys from JWKs endpoint [$jwksEndpoint] are not available"))
+        }
+
+      case found =>
+        Future.successful(found)
     }
 
-  private def refreshKeys(): Future[Done] =
-    RemoteKeyProvider
-      .getRawJwks(jwksEndpoint, context)
+  private def refreshKeys(): Future[Boolean] =
+    Future
+      .firstCompletedOf(
+        Seq(
+          Future.delegate(RemoteKeyProvider.getRawJwks(jwksEndpoint, context)),
+          after(timeout.duration)(
+            Future.failed(
+              ProviderFailure(s"JWKs endpoint [$jwksEndpoint] did not respond within [${timeout.duration.toString}]")
+            )
+          )
+        )
+      )
       .flatMap(loadKeys)
       .map { _ =>
         metrics.recordKeyRefresh(provider = jwksEndpoint, successful = true)
-
-        scheduleKeysRefresh(delay = refreshInterval)
-        Done
+        true
       }
       .recover { case NonFatal(e) =>
         metrics.recordKeyRefresh(provider = jwksEndpoint, successful = false)
@@ -82,42 +119,39 @@ final class RemoteKeyProvider(
           e.getClass.getSimpleName,
           e.getMessage
         )
-        scheduleKeysRefresh(delay = refreshRetryInterval)
-        Done
+        false
       }
-
-  private def scheduleKeysRefresh(delay: FiniteDuration): Unit = {
-    log.debug("Scheduling loading of keys from JWKs endpoint [{}] in [{}] second(s)", jwksEndpoint, delay.toSeconds)
-    val _ = system.scheduler.scheduleOnce(
-      delay = delay,
-      runnable = () => {
-        val _ = refreshKeys()
-      }
-    )
-  }
 
   private def loadKeys(rawJwks: String): Future[Done] =
     Future
       .fromTry(RemoteKeyProvider.parseJwks(rawJwks))
       .flatMap { jwks =>
-        Future
-          .sequence(
-            jwks.map {
-              case Right(jwk) =>
-                log.debugN(
-                  "JWKs endpoint [{}] provided key [{}] with algorithm [{}]",
-                  jwksEndpoint,
-                  jwk.id,
-                  jwk.key.getAlgorithm
-                )
-                cache.put(jwk.id, jwk.key)
+        val loaded = jwks.flatMap {
+          case Right(jwk) =>
+            log.debugN(
+              "JWKs endpoint [{}] provided key [{}] with algorithm [{}]",
+              jwksEndpoint,
+              jwk.id,
+              jwk.key.getAlgorithm
+            )
+            Some(jwk.id -> jwk.key)
 
-              case Left(failure) =>
-                log.warnN("JWKs endpoint [{}] provided key that could not be handled: [{}]", jwksEndpoint, failure)
-                Future.successful(Done)
-            }
-          )
-          .map(_ => Done)
+          case Left(failure) =>
+            log.warnN("JWKs endpoint [{}] provided key that could not be handled: [{}]", jwksEndpoint, failure)
+            None
+        }.toMap
+
+        if (loaded.isEmpty) {
+          Future.failed(ProviderFailure(s"JWKs endpoint [$jwksEndpoint] provided no usable keys"))
+        } else {
+          for {
+            _ <- cache.load(loaded)
+            existing <- cache.entries
+            _ <- Future.sequence(existing.keys.filterNot(loaded.contains).toSeq.map(cache.delete))
+          } yield {
+            Done
+          }
+        }
       }
 }
 
@@ -147,6 +181,63 @@ object RemoteKeyProvider {
 
   final case class Jwk(id: String, key: Key)
   final case class UnusableJwk(failure: String)
+
+  private sealed trait Message
+  private final case class Refresh(replyTo: ActorRef[Boolean]) extends Message
+  private case object RefreshScheduled extends Message
+  private final case class RefreshCompleted(successful: Boolean) extends Message
+
+  private case object RefreshTimerKey
+
+  private def refresher(
+    jwksEndpoint: String,
+    refresh: () => Future[Boolean],
+    refreshInterval: FiniteDuration,
+    refreshRetryInterval: FiniteDuration
+  ): Behavior[Message] =
+    Behaviors.setup { ctx =>
+      Behaviors.withTimers { timers =>
+        def start(waiting: List[ActorRef[Boolean]]): Behavior[Message] = {
+          timers.cancel(RefreshTimerKey)
+          ctx.pipeToSelf(refresh())(result => RefreshCompleted(successful = result.getOrElse(false)))
+          refreshing(waiting)
+        }
+
+        def refreshing(waiting: List[ActorRef[Boolean]]): Behavior[Message] =
+          Behaviors.receiveMessagePartial {
+            case Refresh(replyTo) =>
+              refreshing(replyTo :: waiting)
+
+            case RefreshCompleted(successful) =>
+              waiting.foreach(_ ! successful)
+
+              val delay = if (successful) refreshInterval else refreshRetryInterval
+              ctx.log.debug(
+                "Scheduling loading of keys from JWKs endpoint [{}] in [{}] second(s)",
+                jwksEndpoint,
+                delay.toSeconds
+              )
+              timers.startSingleTimer(RefreshTimerKey, RefreshScheduled, delay)
+
+              idle(refreshAllowed = refreshRetryInterval.fromNow, successful = successful)
+          }
+
+        def idle(refreshAllowed: Deadline, successful: Boolean): Behavior[Message] =
+          Behaviors.receiveMessagePartial {
+            case Refresh(replyTo) if refreshAllowed.hasTimeLeft() =>
+              replyTo ! successful
+              Behaviors.same
+
+            case Refresh(replyTo) =>
+              start(waiting = List(replyTo))
+
+            case RefreshScheduled =>
+              start(waiting = List.empty)
+          }
+
+        start(waiting = List.empty)
+      }
+    }
 
   def parseJwks(rawJwks: String): Try[Seq[Either[UnusableJwk, Jwk]]] =
     Try(new JsonWebKeySet(rawJwks)).map { jwks =>
